@@ -55,6 +55,39 @@ CLIPS = {
 
 The command (`!mynewclip`) is registered automatically.
 
+### Custom sounds (local files, no YouTube)
+
+Any audio file dropped in the custom sounds folder becomes a command, named
+after the file: `skill.m4a` → `!skill`, `bruh.mp3` → `!bruh`. Common formats
+work (mp3, m4a, ogg, opus, webm, wav, flac, aac — plus pre-encoded `.dca`),
+and file names must use only letters, digits and underscores. A file named
+like one of the YouTube clips **replaces** it — which is also the easiest way
+to make `!skill`/`!ded` immune to YouTube's cloud-IP blocking:
+
+1. On your own computer, grab the audio once —
+   `yt-dlp -f bestaudio -o skill.m4a "https://www.youtube.com/watch?v=..."` —
+   or use any audio file you already have.
+2. Copy it to the host: `scp skill.m4a ubuntu@your-vm:~/custom-sounds/`
+3. Run the container with the folder mounted (compose already does this
+   with a `./custom-sounds` folder next to `compose.yaml`):
+
+   ```bash
+   docker run -d --name skill-issue-bot --restart unless-stopped \
+     --log-opt max-size=10m --log-opt max-file=3 \
+     -e DISCORD_TOKEN=your-token-here \
+     -v /home/ubuntu/custom-sounds:/custom-sounds:ro \
+     ghcr.io/riles22/skill-issue-bot:latest
+   ```
+
+The folder is scanned at startup, so restart after adding files
+(`docker restart skill-issue-bot`). Outside Docker, point the
+`CUSTOM_SOUNDS_DIR` environment variable at your folder.
+
+Custom sound files stay out of this repository on purpose: the airhorn
+sounds are MIT-licensed, but audio ripped from YouTube generally is not
+redistributable, so it belongs in your deployment, not in git (the
+`custom-sounds/` folder is git-ignored for exactly that reason).
+
 ## Setup
 
 ### 1. Create the Discord application
@@ -216,6 +249,32 @@ bot against a real server once and check:
 - **Keep `yt-dlp` fresh.** YouTube changes constantly; if clips stop playing
   with extraction errors, rebuild the image (or `pip install -U yt-dlp`) to
   pick up the latest release. Dependabot opens weekly bump PRs for this.
+- **YouTube blocks most cloud/datacenter IPs.** If the logs show
+  `Sign in to confirm you're not a bot` on a cloud VM (Oracle, GCP, AWS, …),
+  YouTube is refusing the host's IP, not malfunctioning — home IPs rarely hit
+  this. The fix is giving yt-dlp account cookies, exactly as its error
+  message suggests:
+  1. On your own computer, sign in to YouTube — **use a throwaway Google
+     account**; the cookie file grants access to that account, so treat it
+     like a password and never use your main account.
+  2. Export cookies in Netscape format with a browser extension such as "Get
+     cookies.txt LOCALLY" ([exporting tips](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies)).
+  3. Copy the file to the host (`scp cookies.txt ubuntu@your-vm:~/`) and run
+     the container with it mounted:
+
+     ```bash
+     docker run -d --name skill-issue-bot --restart unless-stopped \
+       --log-opt max-size=10m --log-opt max-file=3 \
+       -e DISCORD_TOKEN=your-token-here \
+       -e YTDLP_COOKIES=/cookies.txt \
+       -v /home/ubuntu/cookies.txt:/cookies.txt:ro \
+       ghcr.io/riles22/skill-issue-bot:latest
+     ```
+
+  A read-only mount is fine — the bot hands yt-dlp a private writable copy
+  (YouTube rotates cookie values on use). If clips stop working months later,
+  re-export the cookies. The airhorn commands never need any of this — they
+  play local files.
 - **YouTube extraction is bounded.** Individual network calls time out after
   10 seconds (with 2 retries) and a whole extraction is capped at 30 seconds.
   Extraction runs in its own small thread pool, before the bot joins voice or
