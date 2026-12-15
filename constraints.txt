@@ -8,7 +8,7 @@ aiosignal==1.4.0
     # via aiohttp
 attrs==26.1.0
     # via aiohttp
-cffi==2.1.0
+cffi==2.1.1
     # via pynacl
 davey==0.1.6
     # via discord-py
