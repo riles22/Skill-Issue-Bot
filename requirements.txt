@@ -3,4 +3,4 @@
 discord.py[voice]>=2.4,<3.0
 # No upper bound on purpose: yt-dlp must stay current or YouTube extraction breaks
 yt-dlp>=2025.6.9
-python-dotenv>=1.0,<2.0
+python-dotenv>=1.2.4,<2.0
