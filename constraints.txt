@@ -28,7 +28,7 @@ propcache==0.5.2
     # via
     #   aiohttp
     #   yarl
-pycparser==3.0
+pycparser==3.12
     # via cffi
 pynacl==1.5.0
     # via discord-py
