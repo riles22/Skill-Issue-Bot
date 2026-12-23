@@ -1,7 +1,10 @@
 services:
   bot:
+    # `docker compose pull` fetches the published image; `up --build` builds
+    # this folder instead.
+    image: ghcr.io/riles22/skill-issue-bot:latest
     build: .
-    image: skill-issue-bot
+    container_name: skill-issue-bot
     env_file: .env
     restart: unless-stopped
     # Audio files dropped in ./custom-sounds become bot commands

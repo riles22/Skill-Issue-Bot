@@ -40,5 +40,5 @@ typing-extensions==4.16.0
     #   aiosignal
 yarl==1.25.1
     # via aiohttp
-yt-dlp==2026.7.4
+yt-dlp==2026.12.12
     # via -r requirements.txt

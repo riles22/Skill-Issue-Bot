@@ -1,15 +1,14 @@
-# Pinned by digest for reproducible builds (Dependabot bumps it weekly);
+# Pinned by digest for reproducible builds (Dependabot proposes newer ones);
 # the digest is the multi-arch manifest list for python:3.12-slim.
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 # Unbuffered output so logs show up immediately in container logs
 ENV PYTHONUNBUFFERED=1
 
-# ffmpeg for audio transcoding, libopus for Discord voice encoding
-# Pick up Debian security fixes released after the pinned image was built.
+# Pick up Debian security fixes released after the pinned image was built, then
+# add ffmpeg for audio transcoding and libopus for Discord voice encoding
 RUN apt-get update && \
-    apt-get install -y --only-upgrade --no-install-recommends \
-        libc-bin libc6 libssl3t64 libzstd1 openssl openssl-provider-legacy && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends ffmpeg libopus0 && \
     rm -rf /var/lib/apt/lists/*
 

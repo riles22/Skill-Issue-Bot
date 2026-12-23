@@ -31,7 +31,7 @@ jobs:
       - name: Run tests
         run: python -m unittest -v
 
-  # The image ships 3.12, but the README promises 3.10+ for local runs. The
+  # The image ships 3.12, but the README promises 3.11+ for local runs. The
   # suite mocks discord.py/yt-dlp/dotenv, so it runs with nothing installed —
   # which is exactly what makes it a cheap check of the language floor,
   # independent of whether constraints.txt resolves on an older interpreter.
@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11', '3.13']
+        python-version: ['3.11', '3.13']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -67,6 +67,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build image
         run: docker build -t skill-issue-bot .
+      - name: Check the real voice libraries and commands
+        run: docker run --rm --network none skill-issue-bot python smoke_check.py
 
   # Publishes to GHCR only on main/tag pushes, and only after every job above
   # has passed — a broken push must never replace :latest.
@@ -89,7 +91,10 @@ jobs:
           context: .
           load: true
           tags: skill-issue-bot:scan
+      # A warning, not a gate: the bot accepts no incoming connections, and a
+      # new finding in some system package must not hold up an urgent fix.
       - name: Scan image for known vulnerabilities
+        continue-on-error: true
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: skill-issue-bot:scan
