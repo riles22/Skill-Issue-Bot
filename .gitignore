@@ -32,8 +32,9 @@ env/
 ENV/
 .venv/
 
-# Environment variables
+# Secrets: the bot token and YouTube account cookies
 .env
+cookies*.txt
 
 # IDE settings
 .vscode/

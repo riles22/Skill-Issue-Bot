@@ -36,8 +36,10 @@ the original; add a sound name to pick one (e.g. `!airhorn truck`). Sounds are
 the original pre-encoded Opus `.dca` files played natively — no ffmpeg or
 re-encoding involved (see [sounds/README.md](sounds/README.md) for credits).
 
-Every command shares a short per-server cooldown (one per 3 seconds), and
-triggering a new clip while one is playing interrupts it. The bot joins
+Each command has its own short per-server cooldown (one use per 3 seconds), so
+friends can fire different sounds back to back but nobody can spam one. A typo
+doesn't use it up. Triggering a new clip while one is playing interrupts it.
+`!help airhorn` lists a command's sounds. The bot joins
 deafened — it only ever speaks — and nothing it posts can ping a user, a role,
 or `@everyone`, so a clip title is never able to notify a server.
 
@@ -68,8 +70,9 @@ to make `!skill`/`!ded` immune to YouTube's cloud-IP blocking:
    `yt-dlp -f bestaudio -o skill.m4a "https://www.youtube.com/watch?v=..."` —
    or use any audio file you already have.
 2. Copy it to the host: `scp skill.m4a ubuntu@your-vm:~/custom-sounds/`
-3. Run the container with the folder mounted (compose already does this
-   with a `./custom-sounds` folder next to `compose.yaml`):
+3. Compose already mounts a `./custom-sounds` folder next to `compose.yaml`,
+   so with compose just copy the files there. With a bare `docker run`, mount
+   the folder yourself:
 
    ```bash
    docker run -d --name skill-issue-bot --restart unless-stopped \
@@ -127,7 +130,7 @@ docker run --env-file .env skill-issue-bot
 
 ### 3b. Run locally
 
-Requires Python 3.10+ and `ffmpeg` available on your `PATH` (plus libopus,
+Requires Python 3.11+ and `ffmpeg` available on your `PATH` (plus libopus,
 which ffmpeg installs pull in on most systems). ffmpeg is only used for the
 YouTube clips — the airhorn sounds play without it.
 
@@ -143,28 +146,48 @@ about 256–512 MB of RAM. It must stay connected 24/7, which rules out free
 PaaS tiers that sleep on idle (Render, Koyeb, Replit). The genuinely free
 paths are a free cloud VM or spare hardware at home.
 
-On any host with Docker, running it is one command (the image is published
+On any host with Docker, clone the repo and start the published image (built
 for both x86 and ARM on every push to `main`, but only after CI passes):
 
 ```bash
-docker run -d --name skill-issue-bot --restart unless-stopped \
-  --log-opt max-size=10m --log-opt max-file=3 \
-  -e DISCORD_TOKEN=your-token-here \
-  ghcr.io/riles22/skill-issue-bot:latest
+git clone https://github.com/riles22/Skill-Issue-Bot.git ~/Skill-Issue-Bot
+cd ~/Skill-Issue-Bot
+cp .env.example .env   # paste your token
+docker compose pull && docker compose up -d
 ```
 
-(The `--log-opt` flags keep months of logs from filling a small disk; compose
-does this for you.)
+It comes back by itself after crashes and reboots. If a container started with
+a plain `docker run` already exists, remove it first with
+`docker rm -f skill-issue-bot`; the shared name is what stops two copies from
+running side by side on one host.
 
-Or clone the repo and use compose:
+### Keeping the host up to date
+
+Nothing updates a running container by itself, and an old yt-dlp eventually
+stops working with YouTube. This adds a weekly job (Mondays at 5 am, host time)
+that fetches the newest image, restarts the bot only if it changed, and deletes
+the old one. Run it as a user who can run `docker` without `sudo`:
 
 ```bash
-git clone https://github.com/riles22/Skill-Issue-Bot.git && cd Skill-Issue-Bot
-cp .env.example .env   # paste your token
-docker compose up -d --build
+(crontab -l 2>/dev/null; echo '0 5 * * 1 cd ~/Skill-Issue-Bot && docker compose pull -q && docker compose up -d && docker image prune -f') | crontab -
 ```
 
-`--restart unless-stopped` keeps it alive across crashes and reboots either way.
+To go back to an earlier version, change `:latest` in `compose.yaml` to a
+release such as `:1.1.0` (or a full commit SHA) and run `docker compose up -d`.
+
+### Getting an alert when it goes down
+
+Docker restarts a crashed bot but never tells you about one that stays down.
+A free [healthchecks.io](https://healthchecks.io) check does, whether the bot,
+Docker or the whole machine died:
+
+1. Create a check with a period of 5 minutes and a grace time of 5 minutes, and
+   add Discord (or email) under Integrations.
+2. Put its ping address in `.env` as `UPTIME_PING_URL=https://hc-ping.com/...`
+   and run `docker compose up -d`.
+
+The bot fetches that address every 5 minutes, but only while it is really
+connected to Discord. Treat the address as private.
 
 ### Option A: Oracle Cloud Always Free (a real $0-forever VM)
 
@@ -175,7 +198,13 @@ docker compose up -d --build
    always available) or **Ampere A1** (ARM, more RAM but region capacity
    varies). Pick an Ubuntu image and add your SSH key.
 3. SSH in, install Docker (`curl -fsSL https://get.docker.com | sh`), then
-   run the `docker run` command above.
+   follow the steps above.
+
+Two catches: Oracle [may reclaim idle Always Free
+machines](https://docs.oracle.com/en-us/iaas/Content/FreeTier/resourceref.htm),
+and a soundboard bot is idle nearly all the time, so set up the alert above.
+YouTube also blocks most cloud addresses, so save the YouTube clips as
+[custom sounds](#custom-sounds-local-files-no-youtube).
 
 Google Cloud's **e2-micro** (in `us-west1`/`us-central1`/`us-east1`) is an
 equivalent always-free alternative, with the same card-for-verification
@@ -184,9 +213,9 @@ caveat.
 ### Option B: spare hardware at home
 
 A Raspberry Pi (3 or newer), an old laptop, or any box that can stay plugged
-in works fine — the published image includes ARM builds, so the same
-`docker run` command applies. Electricity cost for a Pi is a few dollars a
-year.
+in works fine — the published image includes ARM builds, so the same steps
+apply. Nobody reclaims it for being idle, and YouTube rarely blocks home
+addresses. Electricity cost for a Pi is a few dollars a year.
 
 ### Notes
 
@@ -208,14 +237,27 @@ pip install -r requirements-dev.txt && ruff check .
 The unit tests mock `discord.py`, `yt-dlp`, and `python-dotenv`, so they run
 without any dependencies installed. Lint rules live in `ruff.toml`.
 
-CI runs, on every push and PR: the tests against the exact pinned dependency
-set the image ships, the same tests on Python 3.10/3.11/3.13 (dependency-free,
-which is what makes the "Python 3.10+" claim above a checked one rather than a
-hopeful one), `ruff`, and a Docker image build. Dependabot keeps dependencies
-fresh. Pushes to `main` (and `v*` release tags) additionally publish the GHCR
-image — but only after all of those checks pass and the built image clears a
-Trivy vulnerability scan. Release tags (`git tag v1.0.0 && git push --tags`)
-also publish semver image tags (`:1.0.0`, `:1.0`) alongside `:latest`.
+`smoke_check.py` covers what that leaves out. It loads the real libraries and
+checks that voice can start, ffmpeg can stream, and every command and alias is
+registered. It needs no token and never contacts Discord:
+
+```bash
+docker run --rm --network none skill-issue-bot python smoke_check.py
+```
+
+CI runs, on every PR and every push to `main`: the tests against the exact
+pinned dependency set the image ships, the same tests on Python 3.11 and 3.13
+(dependency-free, which is what makes the "Python 3.11+" claim above a checked
+one rather than a hopeful one), `ruff`, a Docker image build, and
+`smoke_check.py` inside that image. Pushes to `main` (and `v*` release tags)
+additionally publish the GHCR image, but only after all of those checks pass. A
+Trivy vulnerability scan runs before publishing as a warning; it doesn't block,
+so a new finding can't hold up an urgent fix. Release tags (`git tag v1.0.0 &&
+git push --tags`) also publish semver image tags (`:1.0.0`, `:1.0`) alongside
+`:latest`.
+
+Dependabot opens weekly update PRs: one for yt-dlp and one for the other Python
+packages, plus GitHub Actions and the 3.12 base image.
 
 Runtime dependencies are locked in `constraints.txt`, so CI and the Docker
 image install the exact same tested set. To refresh the lock after editing
@@ -235,7 +277,8 @@ bot against a real server once and check:
 2. `!airhorn` — DCA playback works
 3. `!anotha` — chained playback (DJ Khaled followed by an airhorn)
 4. Interrupting a playing clip with another command
-5. Moving the bot between voice channels mid-clip
+5. Moving the bot between voice channels mid-clip, both by dragging it and by
+   playing a sound from another channel
 6. Leaving the bot alone with only other bots (it should disconnect)
 7. `!leave` while a clip is playing
 8. Leaving the voice channel yourself while a clip is playing, then running
@@ -247,8 +290,8 @@ bot against a real server once and check:
 ## Operational notes
 
 - **Keep `yt-dlp` fresh.** YouTube changes constantly; if clips stop playing
-  with extraction errors, rebuild the image (or `pip install -U yt-dlp`) to
-  pick up the latest release. Dependabot opens weekly bump PRs for this.
+  with extraction errors, merge Dependabot's latest yt-dlp PR and update the
+  host (`docker compose pull && docker compose up -d`).
 - **YouTube blocks most cloud/datacenter IPs.** If the logs show
   `Sign in to confirm you're not a bot` on a cloud VM (Oracle, GCP, AWS, …),
   YouTube is refusing the host's IP, not malfunctioning — home IPs rarely hit
@@ -302,6 +345,9 @@ bot against a real server once and check:
   file goes stale. So `docker ps` reporting `unhealthy` means "running but
   not connected to Discord" — check the token and the logs. Outside Docker,
   set `HEALTH_FILE` yourself or leave it unset to disable the heartbeat.
+- **The bot doesn't linger.** It normally leaves when a clip ends. If a dropped
+  connection gets in the way, a check every 5 seconds makes it leave any
+  channel where it has nothing to play, and `!leave` works in that state too.
 - Error replies in Discord are deliberately generic; the full exception and
   traceback are always in the container logs (`docker logs skill-issue-bot`).
 

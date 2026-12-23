@@ -1,7 +1,7 @@
 # Ruff's defaults are only pyflakes plus a few pycodestyle errors. This widens
 # that to the checks that have actually caught things in this codebase's shape:
 # import hygiene, likely-bug patterns, and dead comprehension/loop constructs.
-target-version = "py310"  # the floor the README promises and CI verifies
+target-version = "py311"  # the floor the README promises and CI verifies
 line-length = 100
 
 [lint]
@@ -12,7 +12,7 @@ select = [
     "I",    # import sorting
     "B",    # flake8-bugbear (mutable defaults, loop-variable capture, ...)
     "C4",   # flake8-comprehensions
-    "UP",   # pyupgrade (keep syntax at the 3.10 floor, not older)
+    "UP",   # pyupgrade (keep syntax at the 3.11 floor, not older)
     "RET",  # flake8-return
 ]
 

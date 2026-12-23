@@ -16,3 +16,8 @@ ruff.toml
 venv
 .venv
 custom-sounds/
+# Account cookies must never be baked into an image
+cookies*.txt
+# CI's vulnerability scanner keeps its 2 GB database here
+.cache/
+audit/

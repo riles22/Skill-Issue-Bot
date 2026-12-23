@@ -1,15 +1,35 @@
 version: 2
 updates:
-  # yt-dlp rots fastest; weekly bumps keep YouTube extraction working
+  # yt-dlp rots fastest, so it gets its own pull request; everything else
+  # arrives together. Dependabot stops at its limit of open requests (5 by
+  # default), and that once silently held back yt-dlp for four months.
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 15
+    groups:
+      python-packages:
+        patterns: ["*"]
+        exclude-patterns: ["yt-dlp"]
+    ignore:
+      # discord.py 2.7's voice extra needs PyNaCl below 1.6
+      - dependency-name: pynacl
+        versions: [">=1.6"]
+  # Only refreshes of the 3.12 image; a newer Python is a deliberate change
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 15
+    ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 15
+    groups:
+      actions:
+        patterns: ["*"]

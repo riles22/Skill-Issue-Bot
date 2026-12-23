@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -19,10 +21,22 @@ sys.modules['discord.ext'].commands = sys.modules['discord.ext.commands']
 sys.modules['yt_dlp'] = MagicMock()
 sys.modules['dotenv'] = MagicMock()
 
-# DCASource subclasses discord.AudioSource; give it a real base class
-sys.modules['discord'].AudioSource = object
-
 discord_mock = sys.modules['discord']
+
+
+class FakeFFmpegPCMAudio:
+    """Stands in for discord.FFmpegPCMAudio, handing out canned frames."""
+
+    def __init__(self, source, **kwargs):
+        self.source, self.kwargs, self.frames = source, kwargs, []
+
+    def read(self):
+        return self.frames.pop(0) if self.frames else b''
+
+
+# Things app.py subclasses need real base classes
+discord_mock.AudioSource = object
+discord_mock.FFmpegPCMAudio = FakeFFmpegPCMAudio
 
 # Real exception types so app code can catch them in `except` clauses
 # (Forbidden subclasses HTTPException in discord.py, as it does here)
@@ -46,6 +60,11 @@ commands_mock.cooldown.side_effect = side_effect_decorator
 # Real exception types so app code can isinstance() against them
 commands_mock.CommandNotFound = type('CommandNotFound', (Exception,), {})
 commands_mock.CommandOnCooldown = type('CommandOnCooldown', (Exception,), {})
+commands_mock.UserInputError = type('UserInputError', (Exception,), {})
+
+# app.py subclasses the stock help command
+commands_mock.DefaultHelpCommand = type(
+    'DefaultHelpCommand', (), {'__init__': lambda self, **options: None})
 
 # Importing app needs no token (DISCORD_TOKEN is only checked in _main),
 # but it must happen after the sys.modules mocks above — hence the noqa.
@@ -61,17 +80,29 @@ def make_voice_ctx():
     """Build a ctx mock for a user in a guild voice channel, plus the voice client."""
     ctx = MagicMock()
     ctx.send = AsyncMock()
+    ctx.typing = AsyncMock()
     ctx.guild.id = 1234
     ctx.voice_client = None
+    channel = ctx.author.voice.channel
+    channel.user_limit = 0  # no limit; permissions default to granted
 
     vc = MagicMock()
     vc.is_playing.return_value = False
     vc.is_connected.return_value = True
     vc.disconnect = AsyncMock()
-    vc.move_to = AsyncMock()
-    vc.channel = ctx.author.voice.channel
-    ctx.author.voice.channel.connect = AsyncMock(return_value=vc)
+    vc.channel = channel
+    channel.connect = AsyncMock(return_value=vc)
     return ctx, vc
+
+
+def make_guild(voice_client=None, listed_in_voice=False):
+    """Build a guild mock. `listed_in_voice` is Discord's own record of the bot."""
+    guild = MagicMock()
+    guild.id = 1234
+    guild.voice_client = voice_client
+    guild.me.voice = MagicMock() if listed_in_voice else None
+    guild.change_voice_state = AsyncMock()
+    return guild
 
 
 def configure_extraction(result=None, error=None):
@@ -305,7 +336,7 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
             path = os.path.join(tmp, 'bruh.mp3')
             open(path, 'w').close()
 
-            with patch.object(app.discord, 'FFmpegPCMAudio') as ffmpeg:
+            with patch.object(app, 'FFmpegClip') as ffmpeg:
                 await app.play_file(ctx, path)
 
         ffmpeg.assert_called_once_with(path, options='-vn')
@@ -319,7 +350,7 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
             path = os.path.join(tmp, 'bruh.mp3')
             open(path, 'w').close()
 
-            with patch.object(app.discord, 'FFmpegPCMAudio'):
+            with patch.object(app, 'FFmpegClip'):
                 await app.play_file(ctx, path)
 
         # A custom play must stale-out any still-extracting YouTube clip
@@ -381,7 +412,7 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
             path = os.path.join(tmp, 'bruh.mp3')
             open(path, 'w').close()
 
-            with patch.object(app.discord, 'FFmpegPCMAudio'):
+            with patch.object(app, 'FFmpegClip'):
                 await app.play_file(ctx, path)
 
         vc.play.assert_not_called()
@@ -393,7 +424,7 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
             path = os.path.join(tmp, 'bruh.mp3')
             open(path, 'w').close()
 
-            with patch.object(app.discord, 'FFmpegPCMAudio'):
+            with patch.object(app, 'FFmpegClip'):
                 await app.play_file(ctx, path)
 
         # The finished-clip callback must be wired to the generation logic
@@ -520,17 +551,20 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(kwargs['timeout'], 0)
         self.assertLess(kwargs['timeout'], 30)
 
-    async def test_moves_to_callers_channel_when_already_connected(self):
+    async def test_joins_callers_channel_when_connected_elsewhere(self):
         ctx, vc = make_voice_ctx()
-        ctx.voice_client = vc
-        vc.channel = MagicMock()  # bot is sitting in a different channel
+        old = MagicMock()  # bot is sitting in a different channel
+        old.disconnect = AsyncMock()
+        ctx.voice_client = old
         configure_extraction({'url': 'http://audio.url', 'title': 'Test Video'})
 
         await app.play_audio(ctx, "http://youtube.com/video")
 
-        vc.move_to.assert_awaited_once()
-        self.assertIs(vc.move_to.call_args.args[0], ctx.author.voice.channel)
-        ctx.author.voice.channel.connect.assert_not_called()
+        # Leaves and rejoins; discord.py's move_to stalls soon after joining
+        old.disconnect.assert_awaited_once_with(force=True)
+        old.move_to.assert_not_called()
+        old.play.assert_not_called()
+        ctx.author.voice.channel.connect.assert_awaited_once()
         vc.play.assert_called_once()
 
     async def test_caller_leaving_before_connect_is_reported(self):
@@ -538,10 +572,99 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
         # The caller can leave while an older clip holds the guild's play lock
         ctx.author.voice = None
 
-        result = await app._connect_to_caller(ctx)
+        self.assertFalse(await app._play_source(ctx, MagicMock()))
 
-        self.assertIsNone(result)
         ctx.send.assert_called_with("You are not connected to a voice channel.")
+
+    async def test_unusable_channels_are_refused_without_trying_to_join(self):
+        for missing in ('view_channel', 'connect', 'speak'):
+            with self.subTest(missing=missing):
+                ctx, vc = make_voice_ctx()
+                channel = ctx.author.voice.channel
+                setattr(channel.permissions_for.return_value, missing, False)
+
+                await app.play_local(ctx, ['x.dca'])
+
+                # Discord never answers a join it won't allow, so trying one
+                # would block the server until it timed out
+                channel.connect.assert_not_called()
+                self.assertIn("can't join or speak", ctx.send.call_args.args[0])
+
+    async def test_full_channel_is_refused_unless_bot_may_bypass_it(self):
+        ctx, vc = make_voice_ctx()
+        channel = ctx.author.voice.channel
+        channel.user_limit = 2
+        channel.voice_states = {1: MagicMock(), 2: MagicMock()}
+        channel.permissions_for.return_value.move_members = False
+
+        self.assertIsNone(await app._joinable_channel(ctx))
+        self.assertIn('full', ctx.send.call_args.args[0])
+
+        channel.permissions_for.return_value.move_members = True
+        self.assertIs(await app._joinable_channel(ctx), channel)
+
+    async def test_bot_does_not_count_itself_toward_a_full_channel(self):
+        ctx, vc = make_voice_ctx()
+        channel = ctx.author.voice.channel
+        ctx.guild.me.id = 99
+        channel.user_limit = 2
+        channel.voice_states = {1: MagicMock(), 99: MagicMock()}
+        channel.permissions_for.return_value.move_members = False
+
+        # Still listed because it is just leaving after the last clip
+        self.assertIs(await app._joinable_channel(ctx), channel)
+
+    async def test_refused_caller_leaves_the_current_clip_alone(self):
+        ctx, vc = make_voice_ctx()
+        ctx.author.voice.channel.permissions_for.return_value.connect = False
+        playing = MagicMock()  # a clip is playing in some other channel
+        ctx.voice_client = playing
+        app._play_generation[ctx.guild.id] = 5
+
+        # Straight to the locked half, as if the caller moved while waiting
+        self.assertFalse(await app._play_source(ctx, MagicMock()))
+
+        playing.stop.assert_not_called()
+        # Still the current clip, so it still leaves the channel when it ends
+        self.assertEqual(app._play_generation[ctx.guild.id], 5)
+
+    async def test_waits_for_the_previous_connection_to_close(self):
+        ctx, vc = make_voice_ctx()
+        leaving = MagicMock()
+        leaving.is_connected.return_value = False
+        ctx.voice_client = leaving
+
+        async def finish_leaving(delay):
+            ctx.voice_client = None
+
+        # A command sent as the bot leaves used to be refused outright
+        with patch('asyncio.sleep', finish_leaving):
+            await app.play_local(ctx, ['x.dca'])
+
+        ctx.author.voice.channel.connect.assert_awaited_once()
+        vc.play.assert_called_once()
+        ctx.send.assert_not_called()
+
+    async def test_gives_up_on_a_connection_that_never_settles(self):
+        ctx, vc = make_voice_ctx()
+        dead = MagicMock()
+        dead.is_connected.return_value = False
+        dead.disconnect = AsyncMock()
+        ctx.voice_client = dead
+
+        with patch.object(app, 'VOICE_SETTLE_TIMEOUT', 0):
+            await app.play_local(ctx, ['x.dca'])
+
+        dead.disconnect.assert_awaited_once_with(force=True)
+        vc.play.assert_called_once()
+
+    async def test_not_being_in_voice_does_not_cost_the_cooldown(self):
+        ctx, vc = make_voice_ctx()
+        ctx.author.voice = None
+
+        await app.play_local(ctx, ['x.dca'])
+
+        ctx.command.reset_cooldown.assert_called_once_with(ctx)
 
     async def test_connect_error_message_hides_details(self):
         ctx, vc = make_voice_ctx()
@@ -553,6 +676,12 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Couldn't connect", message)
         self.assertNotIn("internal.url", message)
         vc.play.assert_not_called()
+
+    async def end_clip(self, after, error=None):
+        """Runs an after-play callback the way the audio thread would."""
+        with patch('asyncio.run_coroutine_threadsafe') as rct:
+            after(error)
+        await rct.call_args.args[0]
 
     async def test_interrupting_a_clip_does_not_disconnect(self):
         ctx, vc = make_voice_ctx()
@@ -567,24 +696,46 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
         await app.play_audio(ctx, "http://youtube.com/two")
         after_second = vc.play.call_args.kwargs['after']
 
-        with patch('asyncio.run_coroutine_threadsafe') as rct:
-            # The interrupted clip's callback fires (vc.stop did this in real
-            # life); it must NOT disconnect the bot from under the new clip.
-            after_first(None)
-            rct.assert_not_called()
+        # The interrupted clip's callback fires (vc.stop did this in real
+        # life); it must NOT disconnect the bot from under the new clip.
+        await self.end_clip(after_first)
+        vc.disconnect.assert_not_awaited()
 
-            # The latest clip finishing naturally does disconnect.
-            after_second(None)
-            rct.assert_called_once()
-            rct.call_args.args[0].close()  # tidy up the un-awaited coroutine
+        # The latest clip finishing naturally does disconnect, and forces it:
+        # discord.py ignores a plain disconnect while it is reconnecting.
+        await self.end_clip(after_second)
+        vc.disconnect.assert_awaited_once_with(force=True)
+
+    async def test_failed_clip_is_reported_without_details(self):
+        ctx, vc = make_voice_ctx()
+        await app.play_local(ctx, ['x.dca'])
+
+        await self.end_clip(vc.play.call_args.kwargs['after'],
+                            RuntimeError('http://internal.url'))
+
+        vc.disconnect.assert_awaited_once()
+        message = ctx.send.call_args.args[0]
+        self.assertIn('failed to play', message)
+        self.assertNotIn('internal.url', message)
+
+    def test_ffmpeg_clip_with_no_audio_raises(self):
+        with self.assertRaises(RuntimeError):
+            app.FFmpegClip('broken.mp3').read()
+
+    def test_ffmpeg_clip_with_audio_ends_normally(self):
+        clip = app.FFmpegClip('fine.mp3')
+        clip.frames = [b'one', b'two']
+        self.assertEqual([clip.read() for _ in range(4)], [b'one', b'two', b'', b''])
 
     def test_after_playing_survives_closed_event_loop(self):
         # The audio thread outlives the event loop during shutdown, so the
         # after-play callback can fire with nothing left to schedule onto.
         vc = MagicMock()
         vc.disconnect = AsyncMock()
+        ctx = MagicMock()
+        ctx.guild.id = 4321
         app._play_generation[4321] = 7
-        after = app._make_after_playing(vc, 4321, 7)
+        after = app._make_after_playing(ctx, vc, 7)
 
         with patch('asyncio.run_coroutine_threadsafe',
                    side_effect=RuntimeError('event loop is closed')):
@@ -612,23 +763,86 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"!{collection['commands'][0]}", message)
 
     async def test_leave_command(self):
+        vc = MagicMock()
+        vc.disconnect = AsyncMock()
         ctx = MagicMock()
-        ctx.voice_client = AsyncMock()
+        ctx.guild = make_guild(voice_client=vc)
         ctx.send = AsyncMock()
 
         await app.leave(ctx)
 
-        ctx.voice_client.disconnect.assert_called_once()
+        vc.disconnect.assert_awaited_once_with(force=True)
         ctx.send.assert_called_with("Disconnected.")
 
     async def test_leave_when_not_in_voice(self):
         ctx = MagicMock()
-        ctx.voice_client = None
+        ctx.guild = make_guild()
+        ctx.send = AsyncMock()
+
+        await app.leave(ctx)
+
+        ctx.guild.change_voice_state.assert_not_awaited()
+        ctx.send.assert_called_with("I am not in a voice channel.")
+
+    async def test_leave_works_with_no_voice_client(self):
+        # After a dropped connection Discord can still list the bot in a
+        # channel that discord.py has forgotten about
+        ctx = MagicMock()
+        ctx.guild = make_guild(listed_in_voice=True)
+        ctx.send = AsyncMock()
+
+        await app.leave(ctx)
+
+        ctx.guild.change_voice_state.assert_awaited_once_with(channel=None)
+        ctx.send.assert_called_with("Disconnected.")
+
+    async def test_leave_in_a_dm(self):
+        ctx = MagicMock()
+        ctx.guild = None
         ctx.send = AsyncMock()
 
         await app.leave(ctx)
 
         ctx.send.assert_called_with("I am not in a voice channel.")
+
+    async def run_idle_checks(self, guild, checks, connected=True):
+        with patch.object(app.bot, 'is_closed', side_effect=[False] * checks + [True]), \
+                patch.object(app.bot, 'guilds', [guild]), \
+                patch.object(app, '_is_connected', return_value=connected):
+            await app._leave_when_idle(interval=0)
+
+    async def test_idle_bot_leaves_on_the_second_check(self):
+        guild = make_guild(listed_in_voice=True)
+
+        await self.run_idle_checks(guild, checks=1)
+        guild.change_voice_state.assert_not_awaited()  # may just be leaving
+
+        await self.run_idle_checks(guild, checks=2)
+        guild.change_voice_state.assert_awaited_once_with(channel=None)
+
+    async def test_idle_check_ignores_a_bot_that_is_busy(self):
+        vc = MagicMock()
+        vc.disconnect = AsyncMock()
+        vc.is_playing.return_value = True
+        await self.run_idle_checks(make_guild(voice_client=vc), checks=3)
+        vc.disconnect.assert_not_awaited()
+
+        # Not playing yet, but a command holds the lock and is about to
+        vc.is_playing.return_value = False
+        async with app._play_locks[1234]:
+            await self.run_idle_checks(make_guild(voice_client=vc), checks=3)
+        vc.disconnect.assert_not_awaited()
+
+    async def test_idle_check_waits_out_an_outage(self):
+        guild = make_guild(listed_in_voice=True)
+        await self.run_idle_checks(guild, checks=3, connected=False)
+        guild.change_voice_state.assert_not_awaited()
+
+    async def test_idle_check_survives_a_failed_leave(self):
+        guild = make_guild(listed_in_voice=True)
+        guild.change_voice_state.side_effect = RuntimeError('socket closed')
+        await self.run_idle_checks(guild, checks=3)  # must not raise
+        self.assertEqual(guild.change_voice_state.await_count, 2)  # and retries
 
     async def test_command_not_found_is_ignored(self):
         ctx = MagicMock()
@@ -647,6 +861,15 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
         await app.on_command_error(ctx, error)
 
         ctx.send.assert_called_with("Slow down! Try again in 2.5s.")
+
+    async def test_unreadable_command_is_explained(self):
+        ctx = MagicMock()
+        ctx.send = AsyncMock()
+
+        await app.on_command_error(ctx, commands_mock.UserInputError())
+
+        self.assertIn('quotes', ctx.send.call_args.args[0])
+        ctx.command.reset_cooldown.assert_called_once_with(ctx)
 
     async def test_generic_command_error_is_reported(self):
         ctx = MagicMock()
@@ -678,25 +901,82 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SystemExit):
                 await app._main()
 
-    async def test_heartbeat_touches_file_while_ready(self):
-        app.bot.is_closed = MagicMock(side_effect=[False, True])
-        app.bot.is_ready = MagicMock(return_value=True)
-        with tempfile.TemporaryDirectory() as tmp:
+    async def test_main_starts_the_background_tasks(self):
+        started = {}
+
+        def record(name):
+            async def task(*args):
+                started[name] = args
+            return task
+
+        async def fake_start(token):
+            await asyncio.sleep(0)  # let the tasks run, then "disconnect"
+
+        env = {'DISCORD_TOKEN': 'x', 'HEALTH_FILE': '/f', 'UPTIME_PING_URL': 'https://p'}
+        with patch.dict(os.environ, env), \
+                patch.object(app, '_leave_when_idle', record('idle')), \
+                patch.object(app, '_heartbeat', record('heartbeat')), \
+                patch.object(app, '_ping_uptime_monitor', record('ping')), \
+                patch.object(app, '_extract_pool'), \
+                patch.object(app.bot, 'start', fake_start):
+            await app._main()
+
+        self.assertEqual(started, {
+            'idle': (), 'heartbeat': ('/f',), 'ping': ('https://p',)})
+
+    async def heartbeat_writes_file(self, connected):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(app.bot, 'is_closed', side_effect=[False, True]), \
+                patch.object(app, '_is_connected', return_value=connected):
             path = os.path.join(tmp, 'healthy')
-
             await app._heartbeat(path, interval=0)
+            return os.path.isfile(path)
 
-            self.assertTrue(os.path.isfile(path))
+    async def test_heartbeat_touches_file_only_while_connected(self):
+        self.assertTrue(await self.heartbeat_writes_file(connected=True))
+        self.assertFalse(await self.heartbeat_writes_file(connected=False))
 
-    async def test_heartbeat_skips_file_when_not_ready(self):
-        app.bot.is_closed = MagicMock(side_effect=[False, True])
-        app.bot.is_ready = MagicMock(return_value=False)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, 'healthy')
+    def test_is_connected_needs_a_live_socket(self):
+        # discord.py's is_ready() stays True through an outage, so on its own
+        # it would report a bot that Discord can't reach as healthy
+        with patch.object(app.bot, 'is_ready', return_value=True):
+            with patch.object(app.bot, 'ws', MagicMock(open=True)):
+                self.assertTrue(app._is_connected())
+            with patch.object(app.bot, 'ws', MagicMock(open=False)):
+                self.assertFalse(app._is_connected())
+            with patch.object(app.bot, 'ws', None):
+                self.assertFalse(app._is_connected())
+        with patch.object(app.bot, 'is_ready', return_value=False):
+            self.assertFalse(app._is_connected())
 
-            await app._heartbeat(path, interval=0)
+    def test_heartbeat_keeps_up_with_the_docker_health_check(self):
+        root = os.path.dirname(os.path.abspath(app.__file__))
+        with open(os.path.join(root, 'Dockerfile')) as f:
+            max_age = int(re.search(r"HEALTH_FILE'\]\) < (\d+)", f.read()).group(1))
+        # Room for one missed beat before a healthy bot looks unhealthy
+        self.assertLessEqual(app.HEARTBEAT_INTERVAL * 2, max_age)
 
-            self.assertFalse(os.path.exists(path))
+    async def ping(self, connected=True, error=None):
+        with patch.object(app.bot, 'is_closed', side_effect=[False, True]), \
+                patch.object(app, '_is_connected', return_value=connected), \
+                patch('urllib.request.urlopen', side_effect=error) as urlopen, \
+                patch.object(app.log, 'warning') as warning:
+            await app._ping_uptime_monitor('https://hc.example/secret', interval=0)
+        return urlopen, warning
+
+    async def test_uptime_ping_only_while_connected(self):
+        urlopen, _ = await self.ping()
+        self.assertEqual(urlopen.call_args.args[0], 'https://hc.example/secret')
+
+        urlopen, _ = await self.ping(connected=False)
+        urlopen.assert_not_called()
+
+    async def test_uptime_ping_failure_never_logs_the_address(self):
+        _, warning = await self.ping(
+            error=ValueError("unknown url type: 'https://hc.example/secret'"))
+
+        warning.assert_called_once()
+        self.assertNotIn('secret', str(warning.call_args))
 
     async def test_disconnects_when_left_alone(self):
         member = MagicMock()
@@ -706,7 +986,7 @@ class TestBotLogic(unittest.IsolatedAsyncioTestCase):
         bot_member = MagicMock()
         bot_member.bot = True
         vc.channel.members = [bot_member]
-        member.guild.voice_client = vc
+        member.guild = make_guild(voice_client=vc)
 
         await app.on_voice_state_update(member, MagicMock(), MagicMock())
 
@@ -870,6 +1150,8 @@ class TestAirhorn(unittest.IsolatedAsyncioTestCase):
 
         play.assert_not_awaited()
         self.assertIn('Unknown sound', ctx.send.call_args.args[0])
+        # A typo can be corrected straight away
+        ctx.command.reset_cooldown.assert_called_once_with(ctx)
 
     async def test_khaled_chains_into_airhorn(self):
         ctx = MagicMock()
