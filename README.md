@@ -2,10 +2,11 @@
 
 ![CI](https://github.com/riles22/Skill-Issue-Bot/actions/workflows/ci.yml/badge.svg)
 
-A tiny Discord soundboard bot. It joins your voice channel, plays a meme clip,
-and disconnects when the clip ends (or when everyone else leaves the channel).
-It also carries a full recreation of the legendary **Airhorn Solutions** bot
-with all of its original sounds.
+A Discord soundboard you can host yourself. Join a voice channel and type
+`!airhorn truck` to try it. The bot plays the clip, then leaves the channel.
+It includes the original **Airhorn Solutions** sounds.
+
+**[Set up the bot](#setup)** · [Browse commands](#commands) · [Add custom sounds](#custom-sounds-local-files-no-youtube)
 
 ## Commands
 
